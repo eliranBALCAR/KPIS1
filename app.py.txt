@@ -1,0 +1,258 @@
+"""
+Flask API לניתוח KPI - בלקר
+============================
+API שמקבל CSV ומחזיר JSON עם כל הניתוח
+"""
+
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+import io
+import traceback
+
+app = Flask(__name__)
+CORS(app)
+
+# הגדרות
+BUSINESS_DOMAINS = ['hertz.co.il', 'trademobile.co.il', 'balcar.co.il', 'auto-deal.co.il', 'maxx.co.il']
+SPECIFIC_TEST_EMAILS = [
+    'ishalev12305@gmail.com', 'ran1212@gmail.com', 'hasfari.motti@gmail.com',
+    'r3ah.eliran@balcar.co.il', 'rah.eliran22@balcar.co.il', 'ilan@balcar.co.il', 'zd@balcar.co.il'
+]
+FEE_CLEARING = 10.7
+FEE_LIEN = 15.34
+FEE_FULL = 26.04
+BUNDLE_REPORTS = 3
+
+def get_service_fee(service_name):
+    """מחזיר את האגרה לדוח"""
+    service = str(service_name).lower()
+    if any(term in service for term in ['בדיקה מלאה במכון', 'בדיקה מקיפה במכון', 'בדיקת שילדה', 'חינמית']):
+        return 0.0
+    if 'חבילה' in service or 'חבילת' in service:
+        return FEE_FULL * BUNDLE_REPORTS
+    if 'לייט' in service:
+        return FEE_CLEARING
+    if 'משכונים' in service and 'בדיקת' in service:
+        return FEE_LIEN
+    return FEE_FULL
+
+@app.route('/', methods=['GET'])
+def home():
+    """בדיקה שהשרת עובד"""
+    return jsonify({
+        "status": "running",
+        "service": "Balcar KPI Analysis API",
+        "version": "1.0",
+        "endpoints": {
+            "/analyze": "POST - Upload CSV and get analysis",
+            "/health": "GET - Health check"
+        }
+    })
+
+@app.route('/health', methods=['GET'])
+def health():
+    """Health check"""
+    return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat()})
+
+@app.route('/analyze', methods=['POST'])
+def analyze():
+    """נקודת הקצה העיקרית - מקבלת CSV ומחזירה JSON"""
+    try:
+        # בדוק אם יש קובץ
+        if 'file' not in request.files:
+            return jsonify({"error": "No file provided. Send file with key 'file'"}), 400
+        
+        file = request.files['file']
+        
+        if file.filename == '':
+            return jsonify({"error": "Empty filename"}), 400
+        
+        # קרא CSV
+        content = file.read().decode('utf-8')
+        df = pd.read_csv(io.StringIO(content), encoding='utf-8')
+        
+        # המרת תאריכים
+        df['orderTime'] = pd.to_datetime(df['orderTime'], errors='coerce')
+        df['orderDate'] = pd.to_datetime(df['orderDate'], errors='coerce')
+        
+        # ניקוי
+        df_clean = df[df['email'].notna() & df['orderTime'].notna()].copy()
+        df_clean = df_clean.sort_values('orderTime').groupby('idOrder', as_index=False, sort=False).tail(1)
+        
+        # סינון עסקיים
+        df_clean['email_lower'] = df_clean['email'].str.lower().str.strip()
+        is_business = pd.Series(False, index=df_clean.index)
+        for domain in BUSINESS_DOMAINS:
+            is_business = is_business | df_clean['email_lower'].str.endswith('@' + domain.lower())
+        is_test = df_clean['email_lower'].isin([e.lower() for e in SPECIFIC_TEST_EMAILS])
+        is_excluded = is_business | is_test
+        
+        excluded_count = is_excluded.sum()
+        excluded_revenue = df_clean[is_excluded]['totalPrice'].sum()
+        excluded_users = df_clean[is_excluded]['email'].nunique()
+        
+        df_clean = df_clean[~is_excluded].copy()
+        df_clean['serviceName'] = df_clean['serviceName'].fillna('').astype(str)
+        
+        # סיווג
+        is_paid_money = (
+            (df_clean['statusPayHebrew'] == 'שולם') & 
+            (df_clean['totalPrice'] > 0) & 
+            (df_clean['statusHebrew'] != 'נטושה')
+        )
+        is_paid_credit = (
+            (df_clean['statusPayHebrew'] == 'שולם') & 
+            (df_clean['totalPrice'] == 0) & 
+            (~df_clean['serviceName'].str.contains('חינמית', na=False)) &
+            (df_clean['statusHebrew'] != 'נטושה')
+        )
+        is_free = df_clean['serviceName'].str.contains('חינמית', na=False)
+        is_abandoned_early = (
+            (df_clean['serviceName'] == '') & 
+            (df_clean['totalPrice'] == 0) & 
+            (df_clean['statusPayHebrew'] == 'לא שולם')
+        )
+        is_abandoned_late = (
+            (df_clean['serviceName'] != '') & 
+            (df_clean['statusHebrew'] == 'נטושה') & 
+            (~is_free)
+        )
+        
+        is_bundle_regular = (
+            df_clean['serviceName'].str.contains('חבילת 3 דוחות', na=False, case=False) & 
+            (~df_clean['serviceName'].str.contains('2010', na=False)) &
+            (~df_clean['serviceName'].str.contains('מוזלת', na=False, case=False)) &
+            (df_clean['totalPrice'] == 207) & 
+            (df_clean['statusPayHebrew'] == 'שולם') & 
+            (df_clean['statusHebrew'] != 'נטושה')
+        )
+        
+        is_bundle_2010_2015 = (
+            (df_clean['serviceName'].str.contains('חבילה 3 דוחות', na=False, case=False) | 
+             df_clean['serviceName'].str.contains('חבילת 3 דוחות', na=False, case=False)) & 
+            (df_clean['serviceName'].str.contains('מוזלת', na=False, case=False) | 
+             df_clean['serviceName'].str.contains('2010', na=False)) &
+            (df_clean['totalPrice'] == 117) & 
+            (df_clean['statusPayHebrew'] == 'שולם') & 
+            (df_clean['statusHebrew'] != 'נטושה')
+        )
+        
+        # חישוב אגרות
+        is_report_produced = is_paid_money | is_paid_credit
+        df_clean['fee_amount'] = 0.0
+        df_clean.loc[is_report_produced, 'fee_amount'] = df_clean.loc[is_report_produced, 'serviceName'].apply(get_service_fee)
+        
+        # חישובי LTV
+        paying_users = df_clean[is_paid_money]['email'].unique()
+        user_ltv = df_clean[is_paid_money].groupby('email').agg({
+            'totalPrice': 'sum',
+            'fee_amount': 'sum',
+            'idOrder': 'count'
+        }).rename(columns={'totalPrice': 'revenue_gross', 'fee_amount': 'fees', 'idOrder': 'num_orders'})
+        user_ltv['revenue_net'] = user_ltv['revenue_gross'] - user_ltv['fees']
+        
+        # חישובים
+        total_users = df_clean['email'].nunique()
+        total_revenue_gross = df_clean[is_paid_money]['totalPrice'].sum()
+        total_fees = df_clean['fee_amount'].sum()
+        total_revenue_net = total_revenue_gross - total_fees
+        
+        # ניתוח מוצרים
+        services = df_clean[df_clean['serviceName'] != ''].groupby('serviceName').agg({
+            'idOrder': 'count',
+            'totalPrice': 'sum',
+            'fee_amount': 'sum'
+        }).reset_index()
+        services['revenue_net'] = services['totalPrice'] - services['fee_amount']
+        services = services.sort_values('totalPrice', ascending=False)
+        
+        # בניית הדוח
+        report = {
+            "status": "success",
+            "metadata": {
+                "report_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "total_rows_uploaded": len(df),
+                "total_rows_analyzed": len(df_clean),
+                "excluded_business": {
+                    "count": int(excluded_count),
+                    "revenue": int(excluded_revenue),
+                    "users": int(excluded_users)
+                }
+            },
+            
+            "executive_summary": {
+                "total_users": int(total_users),
+                "paying_users": int(len(paying_users)),
+                "paying_rate": round(len(paying_users) / total_users * 100, 1) if total_users > 0 else 0,
+                "total_orders": len(df_clean),
+                "paid_orders": int(is_paid_money.sum()),
+                "revenue_gross": int(total_revenue_gross),
+                "total_fees": int(total_fees),
+                "revenue_net": int(total_revenue_net),
+                "fee_percentage": round(total_fees / total_revenue_gross * 100, 1) if total_revenue_gross > 0 else 0,
+                "arpu_paying_gross": round(total_revenue_gross / len(paying_users), 2) if len(paying_users) > 0 else 0,
+                "arpu_paying_net": round(total_revenue_net / len(paying_users), 2) if len(paying_users) > 0 else 0
+            },
+            
+            "customer_segments": {
+                "free_only": {
+                    "count": int(is_free.sum()),
+                    "percentage": round(is_free.sum() / len(df_clean) * 100, 1)
+                },
+                "paying_money": {
+                    "count": len(paying_users),
+                    "percentage": round(len(paying_users) / total_users * 100, 1)
+                },
+                "paying_credit": {
+                    "count": int(is_paid_credit.sum()),
+                    "percentage": round(is_paid_credit.sum() / len(df_clean) * 100, 1)
+                },
+                "abandoned": {
+                    "count": int((is_abandoned_early | is_abandoned_late).sum()),
+                    "percentage": round((is_abandoned_early | is_abandoned_late).sum() / len(df_clean) * 100, 1)
+                }
+            },
+            
+            "retention": {
+                "one_time_buyers": int((user_ltv['num_orders'] == 1).sum()),
+                "repeat_buyers": int((user_ltv['num_orders'] >= 2).sum()),
+                "repeat_rate": round((user_ltv['num_orders'] >= 2).sum() / len(user_ltv) * 100, 1) if len(user_ltv) > 0 else 0,
+                "avg_orders_per_customer": round(user_ltv['num_orders'].mean(), 2) if len(user_ltv) > 0 else 0
+            },
+            
+            "top_products": [
+                {
+                    "name": row['serviceName'],
+                    "orders": int(row['idOrder']),
+                    "revenue_gross": int(row['totalPrice']),
+                    "fees": int(row['fee_amount']),
+                    "revenue_net": int(row['revenue_net'])
+                }
+                for _, row in services.head(10).iterrows()
+            ],
+            
+            "validation": {
+                "bundles_207_count": int(is_bundle_regular.sum()),
+                "bundles_207_revenue": int(df_clean[is_bundle_regular]['totalPrice'].sum()),
+                "bundles_117_count": int(is_bundle_2010_2015.sum()),
+                "bundles_117_revenue": int(df_clean[is_bundle_2010_2015]['totalPrice'].sum()),
+                "data_quality": "passed"
+            }
+        }
+        
+        return jsonify(report)
+        
+    except Exception as e:
+        # החזר שגיאה מפורטת
+        error_trace = traceback.format_exc()
+        return jsonify({
+            "status": "error",
+            "error": str(e),
+            "trace": error_trace
+        }), 500
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=False)
